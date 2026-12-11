@@ -259,6 +259,7 @@ Switch them on in a demo account first.
 | `CREATE_CLUSTER_CODEBUILD=1` (with `CREATE_CLUSTER=1` and `CREATE_CLUSTER_RUNNER_IMAGE`) | The CodeBuild create runner | A CodeBuild project and a CodeConnections GitHub connection, which needs a one-time approval in the console |
 | `RUNNERS=1` | GitOps Manager's Fargate runners (`scripts/apply_runners.sh`, when the subscription's sync has put `runners/` here and the repository variable `RUNNER_IMAGE` is set) | The bootstrap CodeBuild role gets the runner permissions (ECS, Lambda, Scheduler, security groups). **TEMPORARY:** ECS tasks may assume `EKSManagerAgentRole` |
 | `CLUSTER_MONITOR=1` | The cluster monitor | **TEMPORARY:** ECS tasks may assume `EKSManagerAgentRole`; the agent role may read the M2M client secret |
+| `ENVIRONMENTS=1` (with `CREATE_CLUSTER=1`) | Environments: an environment's VPC, NAT gateway, hosted zones and zone roles, and its cluster files (`environment-network.yml`, `environment-dns.yml`, `environment-cluster-file.yml`, `terraform/environment/`). See [Environments: network and DNS](#environments-network-and-dns) | Applies `terraform/environment-pipeline` (two sign-in roles, one per workflow, GitHub OIDC) and sets the `ENVIRONMENT_NETWORK_ROLE_ARN`, `ENVIRONMENT_DNS_ROLE_ARN` and `SHARED_SERVICES_VPC_ID` repository variables. Creates the GitHub environments `environment-network` and `environment-dns`, deployable from `main` only (with `gh`, as you). Every enrolled workload account gets `EKSManagerEnvironmentNetworkRole` and `EKSManagerEnvironmentDnsRole` (StackSet), and the two SCPs protect the four roles. `EKSManagerAdminRole` is not touched |
 
 `PLAN_ONLY=true`, set as an environment override on the bootstrap or Let's
 Encrypt CodeBuild build, plans and stops without applying. Use it before the
@@ -271,6 +272,302 @@ the repository variable `GOM_APP_CLIENT_ID` and the secret `GOM_APP_PRIVATE_KEY`
 They install Terraform 1.17.1 on the runner themselves
 (`scripts/install_terraform.sh`). See `terraform/README.md` and
 `terraform/create-cluster/README.md`.
+
+## Environments: network and DNS
+
+> **Written 10 Dec 2026, reworked 11 Dec 2026; validated locally; never run
+> in a cloud.** Opt-in (`ENVIRONMENTS=1`). What was checked and what is
+> untested is listed at the end of this section. The IAM policies of the four
+> new roles were written from the AWS documentation and have never met a real
+> API call: expect to adjust them on the first run.
+
+Everything above assumes the VPC, the subnets, the hosted zones and the two
+zone roles already exist. This is for those who do not have them: it creates
+them, per **environment** (`dev`, `uat`, `prod` ...), and writes the cluster
+file the existing cluster create reads. The unit is the environment, not the
+cluster: several clusters share one environment's VPC and zones.
+
+Every piece has a switch, and off means **bring your own**, which is what the
+rest of this README describes: nothing here is required.
+
+### The AWS accounts it needs
+
+As the rest of this bootstrap: an AWS Organization with a **management**
+account, a **shared services** account (the hub: registry, secrets, Terraform
+state, runners) and one or more **workload** accounts listed in
+`topology.json`.
+
+An environment's VPC, zones and roles are created in the **workload account
+its file names**, never in shared services.
+
+**A second workload account** is one more file: `environments/prod.json` with
+another `account` (and `region`). The account must be in `topology.json`, with
+that region, and the bootstrap build must have run since it was added, so that
+the two workload roles exist there. Each environment has its own states, so
+two accounts never share one.
+
+### Roles: one pair per workflow, least privilege
+
+Neither workflow uses `EKSManagerAdminRole`, which is the agent's. Each has a
+sign-in role in shared services and a role of its own in every enrolled
+workload account, and can reach nothing of the other's:
+
+| | `environment-network.yml` | `environment-dns.yml` |
+|---|---|---|
+| GitHub environment the job declares | `environment-network` | `environment-dns` |
+| Sign-in role, shared services (`terraform/environment-pipeline`) | `EKSManagerEnvironmentNetworkGithubActionsRole` | `EKSManagerEnvironmentDnsGithubActionsRole` |
+| Its role in the workload account (StackSet, `enable_environments`) | `EKSManagerEnvironmentNetworkRole` | `EKSManagerEnvironmentDnsRole` |
+| Terraform state it can read and write | `environments/*/network.tfstate` | `environments/*/dns.tfstate` |
+
+`environment-cluster-file.yml` only writes a file: it has no cloud credentials
+and no GitHub environment.
+
+**How a run signs in.** A job that declares a GitHub environment presents the
+OIDC subject `repo:<org>/<repo>:environment:<name>`, and each sign-in role
+trusts exactly one such subject. That subject has **no branch in it**, so what
+keeps a branch push from signing in is the GitHub environment's
+deployment-branch rule: setup creates both environments restricted to `main`
+(a custom branch policy), and each workflow checks the ref again in its first
+step. Do not remove that rule. To require an approval before every run, add
+required reviewers to the two GitHub environments (Settings -> Environments);
+setup leaves them alone on a re-run. Creating an environment takes repository
+administration, which the GitHub App is not given, so setup does this with
+`gh`, as you: `ENVIRONMENTS=1` needs `gh` on `PATH`, signed in as an
+administrator of the repository. On a private repository, GitHub environments
+need a plan that includes them.
+
+**What the workload roles may do**
+([the StackSet template](aws/modules/stackset/eksmanager-enable-account-stackset.yaml)).
+Both exist only in enrolled accounts and are denied outside the account's
+allowed regions.
+
+- `EKSManagerEnvironmentNetworkRole`: create a VPC, subnets, an internet
+  gateway, an Elastic IP, a NAT gateway, route tables and a peering
+  connection, **only when the creating call tags them `EKSManager=Managed`**;
+  change or delete those resource types **only where they carry that tag**.
+  The peering's other end may only be a VPC of the shared services account.
+  It may not add, change or remove the `EKSManager` tag after creation. Read
+  is `ec2:Describe*`. No IAM, no Route 53, no security groups, no instances.
+- `EKSManagerEnvironmentDnsRole`: create and delete hosted zones, tag them,
+  authorize another VPC's association, and **delete** records (a teardown
+  empties a zone before deleting it; it cannot create or change a record).
+  **Route 53 has no tag conditions**, so these are on every zone in the
+  account, not only the ones made here (see the known limits below). In IAM:
+  only roles named `EKSManager-env-*`, created only with
+  `EKSManagerRoleBoundary` attached, their inline policies written only while
+  it is attached. It cannot change itself, the network role,
+  `EKSManagerAdminRole` or any cluster role (none match `EKSManager-env-*`),
+  and holds no `PutRolePermissionsBoundary`, `DeleteRolePermissionsBoundary`,
+  `AttachRolePolicy` or `PassRole`.
+
+**What the sign-in roles may do in shared services**: their own unit's
+states, `sts:AssumeRole` on their one workload role, a read of the two
+cost-tag parameters, and the shared services end of `network.peering.create`
+(network: accept a peering into the shared services VPC and add or remove
+routes in that VPC's route tables; DNS: associate that VPC with a hosted
+zone). Nothing else.
+
+**SCPs.** With the switch on, `ProtectEKSManagerIdentities` (shared services)
+also names the two sign-in roles (4,765 -> 4,921 of 5,120 characters), and
+`ProtectEKSManagerAdminRole` (workload accounts) also covers
+`EKSManagerEnvironment*Role`: their trust and policies can only be changed by
+the StackSet or a break-glass role.
+
+**The StackSet template** with the two roles is over CloudFormation's
+51,200-byte limit as written, because most of the file is comments. With the
+switch on, and only then, whole-line comments are left out of what is sent
+(`aws/modules/stackset/main.tf`); the file keeps them.
+
+### Files
+
+| File | What it is |
+|---|---|
+| `environments/<name>.json` | One per environment, written by you: copy `environments/example-dev.json`. Rules in `environments/environment.schema.json` |
+| `environments/<name>.outputs.json` | Written by the workflows: the VPC, subnets, NAT address, peering, zone ids, name servers and role ARNs they made |
+| `hosted-zones.json` | The environment's entry is added or updated by `environment-dns.yml`, in the shape `example-hosted-zones.json` shows |
+| `clusters/<cluster>.json` | Written once by `environment-cluster-file.yml`, then yours to edit |
+| `terraform/environment/network`, `terraform/environment/dns` | The two Terraform units, each with its own state per environment: `s3://eksmanager-clusters-<acct>/environments/<name>/network.tfstate` and `.../dns.tfstate` |
+| `terraform/environment-pipeline` | The two sign-in roles, applied by `setup-pipeline` |
+| `scripts/environment.py`, `scripts/test_environment.py` | Everything that is not Terraform, and its tests |
+
+```json
+{
+  "name": "dev",
+  "domain": "acme.com",
+  "account": "123456789012",
+  "region": "eu-west-1",
+  "network": { "create": true, "cidr": "10.20.0.0/16", "peering": { "create": true } },
+  "nat": { "create": true },
+  "dns": {
+    "public_zone": { "create": true },
+    "private_zone": { "create": true },
+    "roles": { "create": true }
+  }
+}
+```
+
+`name` is also the environment's `dns-zone-prefix` in `hosted-zones.json` and
+the `zone_prefix` of its clusters. The zones are `<name>.aws.<domain>`: a
+public and a private zone with the same name (see
+[Split-horizon zones](#split-horizon-zones)).
+
+`name` also names what is created (the `Name` tag): `<name>-vpc`,
+`<name>-private-<az>`, `<name>-public-<az>`, `<name>-igw`, `<name>-nat` (the
+gateway and its address), `<name>-private-rt`, `<name>-public-rt`,
+`<name>-peer-shared-services`.
+
+### Switches
+
+| Switch | On | Off (bring your own) |
+|---|---|---|
+| `ENVIRONMENTS=1` when running `setup-pipeline` (with `CREATE_CLUSTER=1`) | The two sign-in roles, the two GitHub environments and the repository variables; after the next bootstrap build, the two workload roles in every enrolled account and the SCP additions (see [Roles](#roles-one-pair-per-workflow-least-privilege)) | Nothing changes: setup, `pinned.auto.tfvars.json`, the StackSet template and both SCPs are what they were |
+| `network.create` | A VPC of `cidr` (`/16` to `/22`), three private subnets across three availability zones, three small public subnets, an internet gateway, route tables, and the `kubernetes.io/role/internal-elb` / `kubernetes.io/role/elb` subnet tags | Name the existing `vpc_id` and `subnet_ids` (the clusters' private subnets, one per zone) |
+| `nat.create` | **One** NAT gateway for the VPC, in the first public subnet (not one per zone). Needs `network.create` | The private subnets get no default route: add your own way out |
+| `network.peering.create` | The new VPC is peered with the **shared services VPC** (setup's `VPC_ID`, where the runners and the agent are): requested from the workload account, accepted in shared services, a route to the shared services range in the new VPC's private route table, and a route to the new VPC in **every** route table of the shared services VPC. `environment-dns.yml` then also associates the private zone with the shared services VPC. Needs `network.create`; the two ranges must not overlap | The path between the two VPCs, and the private zone's association with the shared services VPC, are yours: a **transit gateway** (or your own peering) is not built here |
+| `dns.public_zone.create` | The public zone | `zone_id` of an existing zone, or nothing |
+| `dns.private_zone.create` | The private zone, associated with the environment's VPC (created or named) and, with `network.peering.create`, with the shared services VPC | `zone_id` of an existing zone, or nothing |
+| `dns.roles.create` (on by default when there is a zone) | `EKSManager-env-<name>-cert-manager` and `EKSManager-env-<name>-external-dns`, under `EKSManagerRoleBoundary`, with the trust and permissions of `example-cert-manager-*.json` and `example-external-dns-*.json` | Name your own `cert_manager` and `external_dns` role ARNs, or nothing |
+
+Dependencies are checked before anything is created, with a message that says
+what to change: a NAT gateway needs the network; so does the peering; a
+private zone needs a VPC; the roles need a zone; `create` and a named existing thing contradict each
+other; the account and region must be in `topology.json`.
+
+`hosted-zones.json` is only written when the entry would be complete (both
+zone names and both roles): `lets-encrypt.yml` refuses the whole file over one
+entry without a public zone, and the cluster create refuses a zone without a
+private zone or an `external_dns` role. Otherwise the run says what is missing
+and leaves the file alone.
+
+### Order of runs
+
+1. `setup-pipeline` with `CREATE_CLUSTER=1` and `ENVIRONMENTS=1` (and `gh`
+   signed in as a repository administrator), then the bootstrap build
+   (`bootstrap.yml`), which makes the workload roles.
+2. Commit `environments/<name>.json` to `main`.
+3. **`environment-network.yml`** (`environment`, `action: apply`). Use
+   `dry_run` first: it plans and changes nothing.
+4. **`environment-dns.yml`**. Its run summary lists the public zone's **name
+   servers: add them as NS records at your registrar or in the parent zone.**
+   Nothing here can do that, and until it is done the zone does not resolve
+   from the internet and Let's Encrypt cannot validate a certificate for it.
+5. The push of `hosted-zones.json` starts `sync-crt-mgr-arns.yml` by itself.
+   Set `acme-email` in `hosted-zones.json` if the file is new, then run
+   `lets-encrypt.yml`.
+6. **`environment-cluster-file.yml`** (`environment`, `cluster`,
+   `kubernetes_version`, `prefix_list_group`, the two pools as
+   `<instance type>,<count>,<disk GiB>`). It writes `clusters/<cluster>.json`
+   and checks it against `clusters/cluster.schema.json` and
+   `scripts/create_cluster.py`'s own validation. It never replaces an existing
+   file unless `overwrite` is set.
+7. `bootstrap-create-cluster.yml`, as before.
+
+All three are dispatched from `main`: the two GitHub environments deploy from
+no other branch. Each commits its record the way the cluster create does (a
+pull request squash-merged at once, as the GitHub App: `GOM_APP_CLIENT_ID`,
+`GOM_APP_PRIVATE_KEY`). Each is safe to re-run: an apply that is up to date
+plans no changes.
+
+The cluster's API endpoint is private, and what creates and manages a cluster
+runs in the shared services VPC. With `network.peering.create` the path and
+the name resolution between the two are made for you. With it off, both are
+still yours before the first cluster:
+
+- **A route** between the shared services VPC (the runners' and the agent's
+  subnet) and the environment's VPC: a transit gateway, or your own peering.
+- **The private zone associated with the shared services VPC**, as described
+  under [Customer-owned infrastructure](#customer-owned-infrastructure).
+  Terraform leaves associations added later alone.
+
+Either way, security groups are not changed here: the cluster create already
+opens the cluster's API to the runner subnet's range.
+
+### Teardown
+
+The reverse order, each with `action: destroy` and `confirm` set to the
+environment's name: the clusters first, then `environment-dns.yml`, then
+`environment-network.yml`. `dry_run` shows what would go.
+
+A destroy is **refused** while something still depends on it:
+
+- DNS: a `clusters/*.json` whose `zone_prefix` is the environment, a cluster
+  recorded in `clusters.json` in that zone, or a zone made here that still
+  holds records other than its own NS and SOA.
+- Network: a `clusters/*.json` whose subnets are in the VPC, a
+  `clusters/*.outputs.json` recorded in the VPC, or the environment's private
+  zone still being there (DNS before network).
+
+A network destroy also removes the peering and the routes on both sides; a DNS
+destroy removes the shared services VPC's association first.
+
+`force` goes on regardless, and for DNS deletes the records with the zone.
+After a DNS destroy the environment's entry is taken out of
+`hosted-zones.json` (when it is still the one written here), and the next
+`lets-encrypt.yml` run removes its certificate and secret.
+
+To remove one piece only, set its `create` to `false` and run the unit with
+`action: apply`. An apply that would delete or replace anything is refused
+unless `force` is set, so nothing disappears because of an edit alone.
+
+Not removed by any of this: the sign-in roles (`terraform/environment-pipeline`
+is applied by setup and, like `terraform/create-cluster-pipeline`, is not part
+of `setup-pipeline --destroy`), the two GitHub environments, and the NS
+records you added at the registrar.
+
+### Not built
+
+- **Route 53 Resolver endpoints** (the paid inbound/outbound resolver for
+  resolving private zones from other networks): not built.
+- **A transit gateway**: not built. With `network.peering.create` off, the
+  path to shared services is yours.
+- Peering for a VPC you bring (`network.create` false), and associating a
+  private zone you bring (`zone_id`) with the shared services VPC.
+- A NAT gateway per availability zone, VPC flow logs, VPC endpoints.
+- One workflow that runs all three in order.
+
+### Status: what was checked, and what was not
+
+Written 10 Dec 2026, reworked 11 Dec 2026 (a role pair per workflow instead of
+`EKSManagerAdminRole`; peering). Checked on the machine it was written on,
+nothing in a cloud:
+
+- `terraform validate` on `terraform/environment/network`,
+  `terraform/environment/dns`, `terraform/environment-pipeline` and a copy of
+  `aws/` (Terraform 1.15.7, AWS provider 6.x); `terraform fmt`.
+- `scripts/test_environment.py`: the example files, every dependency rule,
+  the `hosted-zones.json` update, the teardown checks, the generated cluster
+  file passing `clusters/cluster.schema.json` and
+  `scripts/create_cluster.py prepare`, and that the role, GitHub environment
+  and variable names agree across the StackSet, the sign-in roles, the SCP,
+  the workflows and the script.
+- With `ENVIRONMENTS` off: `pinned.auto.tfvars.json` (both setup scripts), the
+  StackSet template body and both SCPs are identical to before.
+- With it on: the template that is sent parses to the same YAML as the file
+  with its comments, adds exactly the two roles, and is 27,674 bytes (39,403
+  with the agentless boundaries as well).
+
+Never run, so untested: every AWS call. In particular the **four roles'
+policies** (written from the documentation: a missing action shows as
+`AccessDenied` naming it, and is added to the StackSet template or
+`terraform/environment-pipeline`), the OIDC sign-in through a GitHub
+environment, the hop, both Terraform applies and destroys, the peering and its
+routes, the cross-account zone association, the roles working for
+`lets-encrypt.yml` and external-dns, the three workflows themselves (including
+the commit through the GitHub App and `sync-crt-mgr-arns.yml` starting from
+it), both setup scripts with `ENVIRONMENTS=1` (including the `gh` calls that
+create the GitHub environments), and the StackSet and SCP updates.
+
+Known limits of the design:
+
+- `EKSManager=Managed` is also the tag on what the cluster create makes. The
+  network role is limited by resource **type** as well (VPCs, subnets,
+  gateways, addresses, route tables, peerings), and the create makes none of
+  those, but a subnet you tagged that way yourself is within its reach.
+- Route 53 cannot limit by tag: the DNS role can delete any hosted zone in the
+  workload account, and delete (never create or change) records in any.
+- With peering, every route table of the shared services VPC gets a route to
+  the environment's VPC. If one of them already routes that range (a transit
+  gateway), the apply fails on it.
 
 ## Architecture — what's confirmed
 

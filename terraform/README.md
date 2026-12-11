@@ -26,6 +26,10 @@ The create-cluster modules, the cluster identities and the handover are
 `setup-pipeline` runs (see the root `README.md`). Without it, nothing here but
 `add-cluster/` and `lets-encrypt/` is used.
 
+The environment modules are **opt-in** too (`ENVIRONMENTS=1`, with
+`CREATE_CLUSTER=1`), written 10 Dec 2026 and never run in a cloud: see
+"Environments: network and DNS" in the root `README.md`.
+
 | Module | Runs | State |
 |---|---|---|
 | `add-cluster/` | Per cluster, by the `eksmanager-prefix-lists` CodeBuild project: `add-cluster-network.yml` / `remove-cluster-network.yml` upload a build rendered by `scripts/generate_add_cluster.py` / `generate_destroy_cluster.py` | `s3://<prefix-lists bucket>/accounts/<account>/clusters/<cluster>/terraform.tfstate` |
@@ -34,6 +38,8 @@ The create-cluster modules, the cluster identities and the handover are
 | `create-cluster/1-cluster` … `4-platform` | Per cluster, by `bootstrap-create-cluster.yml` on GitOps Manager's long-job runners (`gom-aws-long`) | `s3://eksmanager-clusters-<acct>/accounts/<account>/clusters/<cluster>/<stage>.tfstate` |
 | `cluster-identities/<identity>` | Per cluster that already exists (the agent built it), by `bootstrap-cluster-identities.yml` on `gom-aws-long`: adds one missing identity -- today `ack`, the node group operator's role and association. Create-if-missing: never imports, changes or replaces an identity | `s3://eksmanager-clusters-<acct>/accounts/<account>/clusters/<cluster>/identity-<identity>.tfstate` |
 | `modules/ack-identity` | Not on its own: the ACK role, used by `create-cluster/1-cluster` and `cluster-identities/ack` | the caller's |
+| `environment-pipeline/` | Once per client, from the setup machine, only with `ENVIRONMENTS=1`: the environment workflows' two sign-in roles (one per workflow, each trusting its own GitHub environment), with the shared services end of the peering and of the private zone association | `s3://eksmanager-tfstate-<acct>/setup/environment-pipeline/terraform.tfstate` |
+| `environment/network`, `environment/dns` | Per environment (`environments/<name>.json`), by `environment-network.yml` and `environment-dns.yml` on GitHub-hosted runners, through `scripts/run_terraform_stage.sh` (`STATE_KEY`): the environment's VPC, subnets, NAT gateway and peering with the shared services VPC; its hosted zones and zone roles. Each runs as its workflow's own role in the workload account, not `EKSManagerAdminRole` | `s3://eksmanager-clusters-<acct>/environments/<name>/network.tfstate` and `.../dns.tfstate` |
 
 **Prefix lists** (`add-cluster/`): the managed prefix lists themselves are not
 created or managed here. They must already exist in each target account and

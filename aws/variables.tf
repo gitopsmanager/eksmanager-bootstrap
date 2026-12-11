@@ -161,6 +161,18 @@ variable "enable_agentless_boundaries" {
   default     = false
 }
 
+# ENVIRONMENTS: every enrolled workload account gets the environment workflows'
+# two roles (StackSet: EKSManagerEnvironmentNetworkRole and
+# EKSManagerEnvironmentDnsRole), each trusting its sign-in role in the shared
+# services account (terraform/environment-pipeline, made by setup before it
+# pins this). The SCPs protect the four roles. EKSManagerAdminRole is not
+# touched.
+variable "enable_environments" {
+  description = "Create the environment workflows' two roles in the workload accounts (StackSet) and protect them and their sign-in roles (SCPs)."
+  type        = bool
+  default     = false
+}
+
 # RUNNERS: read by scripts/apply_runners.sh in the bootstrap build, not by any
 # resource here. Declared so its pinned.auto.tfvars.json entry is not reported
 # as an undeclared variable.

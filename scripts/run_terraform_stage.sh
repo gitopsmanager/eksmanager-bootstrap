@@ -15,6 +15,13 @@
 # delete or replace anything (an identity update may add and change, never
 # remove: scripts/plan_guard.py).
 #
+# STATE_KEY, when set, is the state's key instead of the cluster's
+# (environment-network.yml, environment-dns.yml: environments/<environment>/<unit>.tfstate;
+# <cluster> is then the environment, used for nothing else).
+#
+# PLAN_DESTROY=1: the plan is a destroy plan (terraform plan -destroy), so
+# mode plan shows what a teardown would remove and mode apply removes it.
+#
 # Terraform: this calls `terraform` (terraform/README.md).
 #
 # Graceful stop. GitHub kills a cancelled step about 10 seconds after the
@@ -117,7 +124,7 @@ dir="${STAGE_DIR:-terraform/create-cluster/$stage}"
 case "$mode" in plan|apply) ;; *) echo "::error::mode must be plan or apply"; exit 1 ;; esac
 
 cp "$tfvars" "$dir/create.auto.tfvars.json"
-key="accounts/$account/clusters/$cluster/$stage.tfstate"
+key="${STATE_KEY:-accounts/$account/clusters/$cluster/$stage.tfstate}"
 
 # tf_run <what> <terraform args...>: one locking command, apart from the step.
 # Sets rc.
@@ -161,7 +168,9 @@ terraform -chdir="$dir" init -input=false -reconfigure \
 echo "::endgroup::"
 
 # -detailed-exitcode: 0 no changes, 2 changes, 1 error.
-tf_run "$stage plan" -chdir="$dir" plan -input=false -no-color -detailed-exitcode -out=tfplan
+plan_args=()
+[ "${PLAN_DESTROY:-}" = 1 ] && plan_args=(-destroy)
+tf_run "$stage plan" -chdir="$dir" plan -input=false -no-color -detailed-exitcode "${plan_args[@]}" -out=tfplan
 case "$rc" in
   0) echo "$stage: no changes" ;;
   2) echo "$stage: changes planned" ;;

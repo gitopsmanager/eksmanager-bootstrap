@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gitopsmanager/eksmanager-bootstrap/environments/environment.schema.json",
+  "title": "EKS Manager environment",
+  "description": "environments/<name>.json, read by environment-network.yml, environment-dns.yml and environment-cluster-file.yml. One file per environment (dev, uat, prod ...): the workload account and region it lives in, and a switch for each piece this repo can create for it. A switch that is off means bring your own: the file names the existing thing instead, or nothing. Files named example-*.json are examples and never applied. scripts/environment.py enforces this schema and the rules between the pieces that a schema cannot say (a private zone needs a VPC, a NAT gateway needs the network, and so on).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "domain", "account", "region", "network", "nat", "dns"],
+  "properties": {
+    "name": {
+      "description": "The environment. Must match the file name. Also the dns-zone-prefix of its entry in hosted-zones.json, and the zone_prefix of its clusters. Lower-case letters, digits and hyphens; at most 36 characters (it is part of two IAM role names).",
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,34}[a-z0-9])?$"
+    },
+    "domain": {
+      "description": "The parent domain. The environment's zones are <name>.aws.<domain>: a public and a private zone with the same name.",
+      "type": "string",
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$"
+    },
+    "account": {
+      "description": "The workload account the environment is created in: one of the accounts in topology.json, where the StackSet has put the environment workflows' two roles. Another environment file may name another account.",
+      "type": "string",
+      "pattern": "^[0-9]{12}$"
+    },
+    "region": { "type": "string", "pattern": "^[a-z]{2}(-[a-z]+)+-[0-9]$" },
+    "network": {
+      "description": "The VPC. create true: a VPC of cidr with three private and three public subnets. create false: the existing vpc_id and its subnet_ids (the clusters' subnets), or neither.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "type": "boolean" },
+        "cidr": {
+          "description": "With create true: the VPC's IPv4 range, /16 to /22.",
+          "type": "string",
+          "pattern": "^[0-9.]+/[0-9]{1,2}$"
+        },
+        "vpc_id": {
+          "description": "With create false: the existing VPC.",
+          "type": "string",
+          "pattern": "^vpc-[0-9a-f]{8,17}$"
+        },
+        "subnet_ids": {
+          "description": "With create false: the existing private subnets for clusters, one per availability zone, in vpc_id.",
+          "type": "array", "minItems": 2, "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^subnet-[0-9a-f]{8,17}$" }
+        },
+        "peering": {
+          "description": "Only with create true. create true: the new VPC is peered with the shared services VPC (where the runners and the agent are), accepted there, with routes on both sides, and environment-dns.yml also associates the private zone with that VPC. create false, or left out: the path between the two is yours to build (a transit gateway, or your own peering).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create"],
+          "properties": {
+            "create": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "nat": {
+      "description": "One NAT gateway for the whole VPC (not one per availability zone). Only with network.create.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "type": "boolean" }
+      }
+    },
+    "dns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["public_zone", "private_zone"],
+      "properties": {
+        "public_zone": { "$ref": "#/$defs/zone" },
+        "private_zone": { "$ref": "#/$defs/zone" },
+        "roles": {
+          "description": "The two roles hosted-zones.json names for the zone. create true (the default): EKSManager-env-<name>-cert-manager and EKSManager-env-<name>-external-dns are made with the zones. create false: name your own here, or leave them out and write hosted-zones.json yourself.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["create"],
+          "properties": {
+            "create": { "type": "boolean" },
+            "cert_manager": { "type": "string", "pattern": "^arn:aws:iam::[0-9]{12}:role/.+$" },
+            "external_dns": { "type": "string", "pattern": "^arn:aws:iam::[0-9]{12}:role/.+$" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "zone": {
+      "description": "create true: the zone <name>.aws.<domain> is made. create false: zone_id names an existing zone to use instead, or is left out for none.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": {
+        "create": { "type": "boolean" },
+        "zone_id": { "type": "string", "pattern": "^Z[A-Z0-9]{1,31}$" }
+      }
+    }
+  }
+}

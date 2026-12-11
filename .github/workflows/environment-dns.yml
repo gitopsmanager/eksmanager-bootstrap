@@ -1,0 +1,285 @@
+# Copyright (c) 2026 GitOps Manager, S.L.
+# SPDX-License-Identifier: Apache-2.0
+# Create (or tear down) one environment's DNS, from environments/<environment>.json,
+# with Terraform (terraform/environment/dns), in the environment's workload
+# account:
+#
+#   the public zone and the private zone <environment>.aws.<domain> (the
+#   private one associated with the environment's VPC and, with
+#   network.peering.create, with the shared services VPC), and the two roles
+#   hosted-zones.json names for a zone: roles.cert_manager
+#   (EKSManager-env-<environment>-cert-manager) and roles.external_dns
+#   (EKSManager-env-<environment>-external-dns), with the trust and
+#   permissions of the repo's example-*-policy.json / example-*-trust*.json.
+#
+#   validate the environment file  ->  (destroy: check nothing depends on it)
+#   -> plan  -> apply that plan  -> record it (environments/<environment>.outputs.json)
+#   -> add or update the environment's entry in hosted-zones.json
+#
+# Why: lets-encrypt.yml and the cluster create read the zone, its account and
+# its two roles from hosted-zones.json, and all of them must already exist.
+# This makes them, for those who do not bring their own, and writes the entry
+# in the existing shape, so both work with no further edits. Opt-in: it needs
+# setup run with ENVIRONMENTS=1 (and CREATE_CLUSTER=1). Each piece has its
+# switch in the file (dns.public_zone.create, dns.private_zone.create,
+# dns.roles.create); off, the file names the existing zone or role instead.
+#
+# One thing nothing here can do: a new public zone resolves from the internet
+# only once its name servers are added as NS records at your registrar or in
+# the parent zone. The run summary lists them.
+#
+# The order for a new environment:  environment-network.yml  ->
+# environment-dns.yml  ->  environment-cluster-file.yml  ->
+# bootstrap-create-cluster.yml. Teardown is the reverse: DNS before network.
+# The push of hosted-zones.json starts sync-crt-mgr-arns.yml on its own; run
+# lets-encrypt.yml after it for the certificate.
+#
+# Where it runs: a GitHub-hosted runner, in the GitHub environment
+# environment-dns. It signs in with GitHub OIDC to
+# EKSManagerEnvironmentDnsGithubActionsRole in the shared services account
+# (terraform/environment-pipeline), which trusts that GitHub environment and
+# nothing else, and Terraform hops from there into the workload account as
+# EKSManagerEnvironmentDnsRole: this workflow's own role there (StackSet,
+# enable_environments), holding what this unit needs and no more. Not
+# EKSManagerAdminRole, and not the other environment workflow's role.
+#
+# main only: setup restricts the GitHub environment's deployment branches to
+# main, so GitHub refuses the job on any other branch before it starts, and
+# the first step checks again. Dispatch this from main. Required reviewers,
+# if you want an approval before every run, are added on the GitHub
+# environment (Settings -> Environments -> environment-dns).
+#
+# Safe to re-run: the unit is its own state
+# (environments/<environment>/dns.tfstate in the create's bucket), and an
+# apply that is up to date plans no changes. Two runs for one environment
+# queue rather than race (concurrency below, shared with
+# environment-network.yml, and the state's lock).
+#
+# What it will not do without force:
+#   - apply: a plan that would DELETE or REPLACE anything is refused before
+#     anything is applied (scripts/plan_guard.py). Turning a zone's or the
+#     roles' create off after they were made is such a plan: look at it with
+#     dry_run, then run again with force.
+#   - destroy: refused while a cluster file or clusters.json names the
+#     environment as its zone, or a zone made here still holds records other
+#     than its own NS and SOA. With force, those records are deleted with
+#     the zone.
+# A destroy also needs confirm to equal the environment name.
+#
+# Repository variables (set by setup-pipeline with ENVIRONMENTS=1 and CREATE_CLUSTER=1):
+#   ENVIRONMENT_DNS_ROLE_ARN      the role this signs in to (GitHub OIDC)
+#   CREATE_CLUSTER_STATE_BUCKET  eksmanager-clusters-<shared services account>
+#   SHARED_SERVICES_ACCOUNT_ID, AWS_REGION (shared services region)
+#   SHARED_SERVICES_VPC_ID       the shared services VPC: the other end of
+#                                network.peering.create
+#   GOM_APP_CLIENT_ID            the GitHub App that commits the record (secret
+#                                GOM_APP_PRIVATE_KEY); required
+name: environment-dns
+
+run-name: "Environment ${{ inputs.environment }}: DNS ${{ inputs.action }}${{ inputs.dry_run && ' (plan only)' || '' }} -- ${{ github.actor }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment name: environments/<environment>.json"
+        required: true
+        type: string
+      action:
+        description: "apply: create or update. destroy: tear the zones and roles down"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+      dry_run:
+        description: "Plan only; change nothing"
+        type: boolean
+        default: false
+      confirm:
+        description: "For destroy: type the environment name again"
+        type: string
+        default: ""
+      force:
+        description: "apply: allow a plan that deletes or replaces. destroy: go on although something depends on it (deletes records)"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write       # sign in to AWS with GitHub OIDC
+  contents: read        # the record is committed as the GitHub App, not with this token
+
+concurrency:
+  group: environment-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  STATE_BUCKET: ${{ vars.CREATE_CLUSTER_STATE_BUCKET }}
+  STATE_REGION: ${{ vars.AWS_REGION }}
+  TFVARS: build/environment/environment.auto.tfvars.json
+  UNIT: dns
+
+jobs:
+  dns:
+    runs-on: ubuntu-24.04
+    # The GitHub environment the sign-in role trusts (the token's subject is
+    # repo:<org>/<repo>:environment:environment-dns). Its deployment branches
+    # are restricted to main by setup.
+    environment: environment-dns
+    timeout-minutes: 60
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v7
+
+      # Before anything signs in or is created: the inputs, and what setup
+      # must have put in place.
+      - name: Check the inputs
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          CONFIRM: ${{ inputs.confirm }}
+          ROLE_ARN: ${{ vars.ENVIRONMENT_DNS_ROLE_ARN }}
+          SHARED_SERVICES_ACCOUNT_ID: ${{ vars.SHARED_SERVICES_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$ENVIRONMENT" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::Not an environment name: $ENVIRONMENT"; exit 1; }
+          if [ "$ACTION" = destroy ] && [ "$CONFIRM" != "$ENVIRONMENT" ]; then
+            echo "::error::A destroy needs the confirm input to equal the environment name ($ENVIRONMENT)"; exit 1
+          fi
+          [ -n "$ROLE_ARN" ] || { echo "::error::Repository variable ENVIRONMENT_DNS_ROLE_ARN is not set: run setup-pipeline with ENVIRONMENTS=1 (and CREATE_CLUSTER=1), then the bootstrap build"; exit 1; }
+          [ -n "$STATE_BUCKET" ] && [ -n "$STATE_REGION" ] && [ -n "$SHARED_SERVICES_ACCOUNT_ID" ] || { echo "::error::Repository variables CREATE_CLUSTER_STATE_BUCKET, AWS_REGION and SHARED_SERVICES_ACCOUNT_ID are required: run setup-pipeline with CREATE_CLUSTER=1"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Run this from main: environments are created from main only (this run is on $GITHUB_REF)"; exit 1; }
+
+      # The record at the end is committed as the GitHub App: fail now, not after
+      # the run has done its work.
+      - name: Check the GitHub App
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          APP_ID: ${{ vars.GOM_APP_CLIENT_ID }}
+          APP_KEY: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+        run: |
+          [ -n "$APP_ID" ] && [ -n "$APP_KEY" ] || { echo "::error::The GitHub App is required: repository variable GOM_APP_CLIENT_ID and secret GOM_APP_PRIVATE_KEY"; exit 1; }
+
+      - name: Install Terraform
+        # Pinned: must match TERRAFORM_VERSION in the buildspecs.
+        shell: bash
+        run: bash scripts/install_terraform.sh 1.17.1
+
+      # GitHub OIDC, to the role setup made for this workflow. The Terraform
+      # provider (and scripts/environment.py, for its reads) assume
+      # EKSManagerEnvironmentDnsRole in the workload account from it.
+      - name: Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.ENVIRONMENT_DNS_ROLE_ARN }}
+          role-session-name: environment-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform version
+          aws --version
+          python3 --version
+          aws sts get-caller-identity --query Arn --output text
+
+      - name: Validate the environment file
+        id: prepare
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+          SHARED_SERVICES_ACCOUNT_ID: ${{ vars.SHARED_SERVICES_ACCOUNT_ID }}
+          SHARED_SERVICES_VPC_ID: ${{ vars.SHARED_SERVICES_VPC_ID }}
+        run: |
+          set -euo pipefail
+          python3 scripts/environment.py prepare --environment "$ENVIRONMENT" --unit "$UNIT" --action "$ACTION" \
+            --shared-services-account-id "$SHARED_SERVICES_ACCOUNT_ID" --shared-services-region "$STATE_REGION" \
+            --shared-services-vpc-id "$SHARED_SERVICES_VPC_ID" --cost-tag-from-ssm
+
+      # Never under something still in use: a cluster in this zone, or records
+      # still in a zone made here (read through EKSManagerEnvironmentDnsRole).
+      - name: Check nothing depends on it
+        if: ${{ inputs.action == 'destroy' }}
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/environment.py destroy-check --environment "$ENVIRONMENT" --unit "$UNIT" $FORCE
+
+      - name: Terraform (dns)
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACCOUNT_ID: ${{ steps.prepare.outputs.account_id }}
+          MODE: ${{ inputs.dry_run && 'plan' || 'apply' }}
+          STAGE_DIR: terraform/environment/dns
+          STATE_KEY: ${{ steps.prepare.outputs.state_key }}
+          PLAN_DESTROY: ${{ inputs.action == 'destroy' && '1' || '' }}
+          # An apply never deletes or replaces unless force says so.
+          NO_DESTROY: ${{ (inputs.action == 'apply' && !inputs.force) && '1' || '' }}
+        run: bash scripts/run_terraform_stage.sh "$UNIT" "$ACCOUNT_ID" "$ENVIRONMENT" "$STATE_BUCKET" "$STATE_REGION" "$MODE" "$TFVARS"
+
+      # Also hosted-zones.json: the environment's entry, added or updated (or
+      # taken out again after a destroy). And the run summary's list of the
+      # public zone's name servers, to add at the registrar or parent zone.
+      - name: Record the outputs
+        id: record
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          if [ "$ACTION" = destroy ]; then
+            python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit "$UNIT" --destroyed
+          else
+            python3 scripts/environment.py record --environment "$ENVIRONMENT" --unit "$UNIT" \
+              --terraform-outputs "build/create-cluster/$UNIT.outputs.json"
+          fi
+
+      # Made here, not earlier: an App token lasts an hour.
+      - name: Token for this repo
+        id: record_app
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GOM_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GOM_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      # The way the cluster create commits its record: through a pull request
+      # squash-merged with retries (gitopsmanager/Auto-Commit-Squash-Merge),
+      # as the GitHub App.
+      - name: Commit the environment record
+        if: ${{ !inputs.dry_run }}
+        uses: gitopsmanager/Auto-Commit-Squash-Merge@v2
+        with:
+          token: ${{ steps.record_app.outputs.token }}
+          repo_owner: ${{ github.repository_owner }}
+          repo_name: ${{ github.event.repository.name }}
+          path: .
+          repo_path_rel: environments
+          extra_paths: ${{ steps.record.outputs.hosted_zones == 'true' && 'hosted-zones.json' || '' }}
+          cluster: ${{ inputs.environment }}
+          skip_if_unchanged: "true"
+          push_auth: token
+          commit_message: "Environment ${{ inputs.environment }}: DNS ${{ inputs.action }} (run ${{ github.run_id }})"
+
+      # After a cancel: Terraform runs apart from the step and has been asked
+      # to stop gracefully (one interrupt). This waits for it to finish what
+      # it is changing, write its state and release its lock; a re-run
+      # continues from there (scripts/run_terraform_stage.sh).
+      - name: Stop Terraform gracefully
+        if: cancelled()
+        shell: bash
+        timeout-minutes: 45
+        run: bash scripts/run_terraform_stage.sh --stop

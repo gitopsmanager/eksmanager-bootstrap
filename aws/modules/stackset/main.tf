@@ -34,6 +34,21 @@ locals {
     for account_id, info in var.account_ou_map :
     "    \"${account_id}\":\n      AllowedRegions: \"${join(",", info.regions)}\""
   ])
+
+  template = templatefile("${path.module}/eksmanager-enable-account-stackset.yaml", {
+    account_region_mappings     = local.account_region_mappings
+    enable_agentless_boundaries = var.enable_agentless_boundaries
+    enable_environments         = var.enable_environments
+  })
+
+  # A StackSet's template body is capped at 51,200 bytes, and the template is
+  # mostly commentary: 47,867 bytes as it stands, about 18,100 of them YAML.
+  # The environment workflows' two roles (enable_environments) add about
+  # 11,900 more, which does not fit. So with that switch on, and only then,
+  # the whole-line comments are left out of what is sent (about 27,700
+  # bytes); the file here keeps them. With the switch off the body is the
+  # rendered template exactly as before.
+  template_body = var.enable_environments ? replace(local.template, "/(?m)^[ \t]*#[^\n]*\r?\n/", "") : local.template
 }
 
 resource "aws_cloudformation_stack_set" "enable_account" {
@@ -41,10 +56,7 @@ resource "aws_cloudformation_stack_set" "enable_account" {
   description      = "Deploys EKSManagerAdminRole with region restriction into each enabled spoke account"
   permission_model = "SERVICE_MANAGED"
   call_as          = "DELEGATED_ADMIN"
-  template_body = templatefile("${path.module}/eksmanager-enable-account-stackset.yaml", {
-    account_region_mappings     = local.account_region_mappings
-    enable_agentless_boundaries = var.enable_agentless_boundaries
-  })
+  template_body    = local.template_body
 
   parameters = {
     SharedServicesAccountId = var.shared_services_account_id
@@ -62,6 +74,11 @@ resource "aws_cloudformation_stack_set" "enable_account" {
     # redeploy existing instances automatically -- re-run the pipeline
     # to apply changes to existing accounts too.
     ignore_changes = []
+
+    precondition {
+      condition     = !var.enable_environments || length(local.template_body) <= 51200
+      error_message = "enable_environments: the StackSet template is over CloudFormation's 51,200 byte limit even without its comments (see local.template_body)."
+    }
   }
 }
 

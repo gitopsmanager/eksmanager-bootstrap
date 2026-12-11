@@ -98,6 +98,8 @@ module "stackset" {
   account_ou_map             = local.account_ou_map
   # Opt-in (false by default: the boundaries are as before).
   enable_agentless_boundaries = var.enable_agentless_boundaries
+  # Opt-in (false by default: the template renders as before).
+  enable_environments = var.enable_environments
 
   depends_on = [module.org]
 }
@@ -115,6 +117,8 @@ module "scp" {
 
   shared_services_account_id = var.shared_services_account_id
   ou_ids                     = local.ou_ids
+  # Opt-in (false by default: both policies are sent as before).
+  enable_environments = var.enable_environments
 
   depends_on = [module.org]
 }

@@ -1250,6 +1250,296 @@ Resources:
         - Key: ManagedBy
           Value: EKSManager
 
+%{ if enable_environments ~}
+  # ---------------------------------------------------------------------------
+  # The environment workflows' two roles (opt-in: enable_environments, pinned
+  # by setup-pipeline with ENVIRONMENTS=1; absent when it is off)
+  # ---------------------------------------------------------------------------
+  # environment-network.yml and environment-dns.yml make an environment's VPC,
+  # zones and zone roles in this account. They do NOT use EKSManagerAdminRole,
+  # which is the agent's: each workflow has a role of its own, holding what its
+  # Terraform unit (terraform/environment/network, terraform/environment/dns)
+  # needs to create AND to tear down, and nothing else.
+  #
+  # Each is assumed by one role in the shared services account
+  # (terraform/environment-pipeline), which GitHub OIDC lets only that
+  # workflow's GitHub environment sign in to. So the network workflow cannot
+  # touch DNS or IAM, and the DNS workflow cannot touch the network.
+  #
+  # Only in enrolled accounts (org_config), and denied outside the account's
+  # allowed regions, as EKSManagerAdminRole is.
+
+  # The network. Everything it creates must carry EKSManager=Managed in the
+  # creating call (aws:RequestTag), and it may change or delete only what
+  # carries that tag (aws:ResourceTag): a VPC, subnet, gateway or route table
+  # that is not this product's is out of its reach.
+  EKSManagerEnvironmentNetworkRole:
+    Type: AWS::IAM::Role
+    Condition: AccountIsEnrolled
+    Properties:
+      RoleName: EKSManagerEnvironmentNetworkRole
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::$${SharedServicesAccountId}:role/EKSManagerEnvironmentNetworkGithubActionsRole"
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EKSManagerEnvironmentNetworkPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Read is wildcarded, as on EKSManagerAdminRole: the provider
+              # reads a resource's surroundings (attributes, default route
+              # table, availability zones) after every write.
+              - Sid: Read
+                Effect: Allow
+                Action: ec2:Describe*
+                Resource: "*"
+              # The leg of a create call that is the NEW resource: allowed only
+              # when the call tags it EKSManager=Managed.
+              - Sid: CreateTagged
+                Effect: Allow
+                Action:
+                  - ec2:CreateVpc
+                  - ec2:CreateSubnet
+                  - ec2:CreateInternetGateway
+                  - ec2:AllocateAddress
+                  - ec2:CreateNatGateway
+                  - ec2:CreateRouteTable
+                Resource:
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:vpc/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:internet-gateway/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:elastic-ip/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:natgateway/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:route-table/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/EKSManager: Managed
+              # The peering to the shared services VPC (network.peering.create):
+              # requested from here, accepted there by the workflow's own role.
+              # The other end may only be a VPC of the shared services account.
+              - Sid: CreateTaggedPeeringToSharedServices
+                Effect: Allow
+                Action: ec2:CreateVpcPeeringConnection
+                Resource: !Sub "arn:aws:ec2:*:$${AWS::AccountId}:vpc-peering-connection/*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/EKSManager: Managed
+                  ArnLike:
+                    ec2:AccepterVpc: !Sub "arn:aws:ec2:*:$${SharedServicesAccountId}:vpc/*"
+              # Tags in the creating call, and only there.
+              - Sid: TagOnCreate
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource:
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:vpc/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:internet-gateway/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:elastic-ip/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:natgateway/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:vpc-peering-connection/*"
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction:
+                      - CreateVpc
+                      - CreateSubnet
+                      - CreateInternetGateway
+                      - AllocateAddress
+                      - CreateNatGateway
+                      - CreateRouteTable
+                      - CreateVpcPeeringConnection
+              # Everything done to a resource that already exists: the other
+              # legs of the create calls above (the VPC a subnet goes in, the
+              # subnet and address of a NAT gateway), every change, and every
+              # delete. Only on what is tagged EKSManager=Managed.
+              - Sid: ChangeAndDeleteManaged
+                Effect: Allow
+                Action:
+                  - ec2:CreateSubnet
+                  - ec2:CreateRouteTable
+                  - ec2:CreateNatGateway
+                  - ec2:CreateVpcPeeringConnection
+                  - ec2:ModifyVpcAttribute
+                  - ec2:ModifySubnetAttribute
+                  - ec2:AttachInternetGateway
+                  - ec2:DetachInternetGateway
+                  - ec2:AssociateRouteTable
+                  - ec2:DisassociateRouteTable
+                  - ec2:ReplaceRouteTableAssociation
+                  - ec2:CreateRoute
+                  - ec2:ReplaceRoute
+                  - ec2:DeleteRoute
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                  - ec2:DeleteVpcPeeringConnection
+                  - ec2:DeleteNatGateway
+                  - ec2:ReleaseAddress
+                  - ec2:DeleteRouteTable
+                  - ec2:DeleteInternetGateway
+                  - ec2:DeleteSubnet
+                  - ec2:DeleteVpc
+                Resource:
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:vpc/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:internet-gateway/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:elastic-ip/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:natgateway/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:route-table/*"
+                  - !Sub "arn:aws:ec2:*:$${AWS::AccountId}:vpc-peering-connection/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/EKSManager: Managed
+              # The tag is what every condition above matches on: it may be set
+              # at creation and never taken off or rewritten afterwards.
+              - Sid: DenyEKSManagerTagChange
+                Effect: Deny
+                Action:
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                Resource: "*"
+                Condition:
+                  "ForAnyValue:StringEquals":
+                    aws:TagKeys: EKSManager
+                  "Null":
+                    ec2:CreateAction: "true"
+              - Sid: DenyOutsideAllowedRegions
+                Effect: Deny
+                NotAction: sts:GetCallerIdentity
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: !Split
+                      - ","
+                      - !FindInMap
+                        - AccountRegionMap
+                        - !Ref "AWS::AccountId"
+                        - "AllowedRegions"
+                        - DefaultValue: "none"
+      Tags:
+        - Key: ManagedBy
+          Value: EKSManager
+
+  # DNS, and the two roles hosted-zones.json names for a zone.
+  #
+  # Route 53 has no tag conditions: IAM cannot limit a hosted zone action to
+  # zones carrying a tag. So the zone statements are on every zone in this
+  # account, and what bounds them is the action list: records may only be
+  # DELETED (a teardown empties a zone it made before deleting it), never
+  # created or changed.
+  #
+  # IAM: only roles named EKSManager-env-*, only created with
+  # EKSManagerRoleBoundary attached, and their policies only written while it
+  # is. Its own name, and every other EKSManager role's, does not match
+  # (EKSManagerEnvironmentDnsRole has no hyphen after EKSManager; the cluster
+  # roles are EKSManager-<cluster>-*, -app-*, -plat-*): it can change neither
+  # itself nor them. It holds no PutRolePermissionsBoundary,
+  # DeleteRolePermissionsBoundary, AttachRolePolicy or PassRole.
+  EKSManagerEnvironmentDnsRole:
+    Type: AWS::IAM::Role
+    Condition: AccountIsEnrolled
+    Properties:
+      RoleName: EKSManagerEnvironmentDnsRole
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::$${SharedServicesAccountId}:role/EKSManagerEnvironmentDnsGithubActionsRole"
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EKSManagerEnvironmentDnsPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # A private zone is created in a VPC: Route 53 checks the caller
+              # can see it.
+              - Sid: CreateZones
+                Effect: Allow
+                Action:
+                  - route53:CreateHostedZone
+                  - route53:ListHostedZones
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeRegions
+                Resource: "*"
+              - Sid: ManageZones
+                Effect: Allow
+                Action:
+                  - route53:GetHostedZone
+                  - route53:UpdateHostedZoneComment
+                  - route53:ChangeTagsForResource
+                  - route53:ListTagsForResource
+                  - route53:ListResourceRecordSets
+                  - route53:GetDNSSEC
+                  - route53:DeleteHostedZone
+                  # The shared services VPC's association with the private
+                  # zone (network.peering.create): authorized here, made from
+                  # that account by the workflow's own role.
+                  - route53:CreateVPCAssociationAuthorization
+                  - route53:DeleteVPCAssociationAuthorization
+                  - route53:ListVPCAssociationAuthorizations
+                Resource: "arn:aws:route53:::hostedzone/*"
+              - Sid: DeleteRecordsOnly
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: "arn:aws:route53:::hostedzone/*"
+                Condition:
+                  "ForAllValues:StringEquals":
+                    route53:ChangeResourceRecordSetsActions: DELETE
+              - Sid: PollChanges
+                Effect: Allow
+                Action: route53:GetChange
+                Resource: "arn:aws:route53:::change/*"
+              - Sid: CreateZoneRolesUnderTheBoundary
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                Resource: !Sub "arn:aws:iam::$${AWS::AccountId}:role/EKSManager-env-*"
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Sub "arn:aws:iam::$${AWS::AccountId}:policy/EKSManagerRoleBoundary"
+              - Sid: ManageZoneRoles
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListInstanceProfilesForRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateRoleDescription
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:DeleteRole
+                Resource: !Sub "arn:aws:iam::$${AWS::AccountId}:role/EKSManager-env-*"
+              - Sid: DenyOutsideAllowedRegions
+                Effect: Deny
+                NotAction:
+                  - iam:*
+                  - route53:*
+                  - sts:GetCallerIdentity
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: !Split
+                      - ","
+                      - !FindInMap
+                        - AccountRegionMap
+                        - !Ref "AWS::AccountId"
+                        - "AllowedRegions"
+                        - DefaultValue: "none"
+      Tags:
+        - Key: ManagedBy
+          Value: EKSManager
+
+%{ endif ~}
 Outputs:
   EKSManagerAdminRoleArn:
     Value: !GetAtt EKSManagerAdminRole.Arn

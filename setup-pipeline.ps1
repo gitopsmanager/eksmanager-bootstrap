@@ -90,6 +90,12 @@
                                         # tasks may assume the agent role
     $env:CLUSTER_MONITOR = "1"          # the cluster monitor: ECS tasks may assume the
                                         # agent role, which may read the M2M client secret
+    $env:ENVIRONMENTS = "1"             # environments (network and DNS, with CREATE_CLUSTER):
+                                        # the two environment workflows' sign-in roles
+                                        # (GitHub OIDC), their GitHub environments (made
+                                        # with gh, as you: needs repository admin) and
+                                        # repo variables, and each workflow's own role in
+                                        # every workload account
     $env:EKSMANAGER_CLIENT_ID = "..."
     $env:EKSMANAGER_CLIENT_SECRET = "..."
     $env:EKSMANAGER_COGNITO_URL = "..."
@@ -226,6 +232,7 @@ $CoreStackRef               = $env:CORE_STACK_REF
 $createClusterEnabled  = $env:CREATE_CLUSTER  -in @("1", "true")
 $runnersEnabled        = $env:RUNNERS         -in @("1", "true")
 $clusterMonitorEnabled = $env:CLUSTER_MONITOR -in @("1", "true")
+$environmentsEnabled   = $env:ENVIRONMENTS    -in @("1", "true")
 # Named to match the Settings -> Terraform tile, and to sit beside
 # MANAGEMENT_ACCOUNT_REGION rather than being the one bare REGION among them.
 # Required, not defaulted: it decides the Terraform state bucket and backend as
@@ -1104,6 +1111,36 @@ if ($ccCodeBuild -and -not $CreateClusterRunnerImage) {
     Write-Error "CREATE_CLUSTER_CODEBUILD=1 needs CREATE_CLUSTER_RUNNER_IMAGE (the CodeBuild runner's image)."
     exit 1
 }
+# The environments keep their Terraform state in the create's bucket, which
+# only CREATE_CLUSTER makes.
+if ($environmentsEnabled -and -not $createClusterEnabled) {
+    Write-Error "ENVIRONMENTS=1 needs CREATE_CLUSTER=1 (the environments' state is kept in the create-cluster state bucket)."
+    exit 1
+}
+# The two GitHub environments are made with gh, as the person running this:
+# creating an environment takes repository administration, which the GitHub
+# App (whose token sets the repository variables) is not given. Checked here,
+# before anything is applied.
+if ($environmentsEnabled) {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        Write-Error "ENVIRONMENTS=1 needs the GitHub CLI (gh) on PATH, signed in (gh auth login) as an administrator of $GithubRepo`: it creates the GitHub environments environment-network and environment-dns."
+        exit 1
+    }
+    # Continue around a call whose stderr is discarded: with Stop, Windows
+    # PowerShell turns a native command's stderr into a terminating error.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $ghIsAdmin = gh api "repos/$GithubRepo" --jq '.permissions.admin' 2>$null
+        $ghRc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($ghRc -ne 0 -or "$ghIsAdmin".Trim() -ne "true") {
+        Write-Error "ENVIRONMENTS=1: gh is not signed in as an administrator of $GithubRepo (gh auth status). Creating a GitHub environment and its deployment-branch rule takes repository administration."
+        exit 1
+    }
+}
 if ($createClusterEnabled) {
 
     Write-Host ""
@@ -1181,6 +1218,123 @@ if ($createClusterEnabled) {
         Write-Host "bootstrap-create-cluster.yml can run."
         Write-Host "================================================================"
     }
+}
+
+# ── Environments: network and DNS (Terraform) ────────────────────────────────
+# Same as setup-pipeline.sh's section of the same name: the sign-in roles of
+# environment-network.yml and environment-dns.yml
+# (EKSManagerEnvironmentNetworkGithubActionsRole and
+# EKSManagerEnvironmentDnsGithubActionsRole, GitHub OIDC), from
+# terraform/environment-pipeline, against its own state beside the others'.
+# Only with ENVIRONMENTS=1 (which needs CREATE_CLUSTER=1: the environments'
+# states go in the create's bucket, under environments/).
+#
+# One role per workflow, and neither is the agent's: each may assume only its
+# own role in the workload accounts (EKSManagerEnvironmentNetworkRole /
+# EKSManagerEnvironmentDnsRole). Those are the StackSet's: enable_environments,
+# pinned below and applied by the next bootstrap build. The sign-in roles are
+# made here first because IAM refuses a trust naming a role that does not
+# exist.
+#
+# What tells the two workflows apart at sign-in is the GitHub environment each
+# job declares: a role trusts the subject repo:<org>/<repo>:environment:<name>.
+# That subject carries no branch, so the branch rule is the GitHub
+# environment's: both are created here with their deployment branches
+# restricted to main.
+$environmentsPipeline = $false
+$environmentNetworkRoleArn = ""
+$environmentDnsRoleArn = ""
+
+# The GitHub environment exists and deploys from main only. Safe to re-run: an
+# environment that already has a custom branch policy is not rewritten (so
+# reviewers added to it are kept), and the main rule is added only when missing.
+function Confirm-GithubEnvironment {
+    param([string]$Name)
+    # A 404 (not there yet) is expected: see the note on Continue above.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $custom = gh api "repos/$GithubRepo/environments/$Name" --jq '.deployment_branch_policy.custom_branch_policies // false' 2>$null
+        $existed = ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if (-not $existed -or "$custom".Trim() -ne "true") {
+        '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' |
+            gh api -X PUT "repos/$GithubRepo/environments/$Name" --input - | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Could not create the GitHub environment $Name on $GithubRepo with a custom deployment-branch policy. (On a private repository this needs a GitHub plan that has environments.)"
+            exit 1
+        }
+        if ($existed) { Write-Host "  GitHub environment $Name`: deployment branches now restricted." }
+        else { Write-Host "  GitHub environment $Name created." }
+    }
+    $policies = @(gh api "repos/$GithubRepo/environments/$Name/deployment-branch-policies" --jq '.branch_policies[].name')
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Could not read the deployment-branch policies of GitHub environment $Name."
+        exit 1
+    }
+    $policies = @($policies | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    if ($policies -cnotcontains "main") {
+        gh api -X POST "repos/$GithubRepo/environments/$Name/deployment-branch-policies" -f name=main -f type=branch | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Could not restrict GitHub environment $Name to main."
+            exit 1
+        }
+        Write-Host "  GitHub environment $Name`: deploys from main only."
+    }
+    $others = @($policies | Where-Object { $_ -cne "main" })
+    if ($others.Count -gt 0) {
+        Write-Host "  WARNING: GitHub environment $Name also allows: $($others -join ' ')"
+        Write-Host "           Anything that can run a workflow there can sign in to that workflow's AWS role. Remove them unless you mean it."
+    }
+}
+
+if ($environmentsEnabled) {
+
+    Write-Host ""
+    Write-Host "================================================================"
+    Write-Host "Running terraform apply (terraform/environment-pipeline)..."
+    Write-Host "================================================================"
+    Write-Host ""
+
+    Push-Location (Join-Path $ScriptDir "terraform\environment-pipeline")
+    Assert-TerraformNotOlderThanState "setup/environment-pipeline/terraform.tfstate"
+    terraform init -input=false "-backend-config=bucket=$StateBucket" "-backend-config=region=$Region"
+    if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Error "terraform init failed (terraform/environment-pipeline)."; exit 1 }
+
+    terraform apply `
+        "-var=shared_services_account_id=$SharedServicesAccountId" `
+        "-var=shared_services_role_name=$SharedServicesRoleName" `
+        "-var=region=$Region" `
+        "-var=state_bucket=$createClusterStateBucket" `
+        "-var=vpc_id=$VpcId" `
+        "-var=github_repo=$GithubRepo" `
+        "-var=github_owner_id=$GithubOwnerId" `
+        "-var=github_repo_id=$GithubRepoId" `
+        "-var=github_oidc_provider_arn=$oidcProviderArn"
+    if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Error "terraform apply failed (terraform/environment-pipeline)."; exit 1 }
+
+    $environmentsPipeline = $true
+    $environmentNetworkRoleArn = terraform output -raw network_role_arn
+    $environmentDnsRoleArn = terraform output -raw dns_role_arn
+    Pop-Location
+
+    Write-Host ""
+    Write-Host "GitHub environments (deployment branches: main only)..."
+    Confirm-GithubEnvironment -Name "environment-network"
+    Confirm-GithubEnvironment -Name "environment-dns"
+
+    Write-Host ""
+    Write-Host "================================================================"
+    Write-Host "NEXT -- run the bootstrap build before the environment workflows"
+    Write-Host "================================================================"
+    Write-Host "pinned.auto.tfvars.json now asks for EKSManagerEnvironmentNetworkRole"
+    Write-Host "and EKSManagerEnvironmentDnsRole in every enrolled workload account;"
+    Write-Host "the next bootstrap build applies it (StackSet). Until then"
+    Write-Host "environment-network.yml and environment-dns.yml fail at the hop"
+    Write-Host "into the workload account."
+    Write-Host "================================================================"
 }
 
 function ConvertTo-Base64Url {
@@ -1282,6 +1436,14 @@ if ($createClusterPipeline) {
     }
 }
 
+# environment-network.yml and environment-dns.yml: each signs in to its own
+# role. The VPC is the other end of network.peering.create.
+if ($environmentsPipeline) {
+    Set-GithubVariable -Name "ENVIRONMENT_NETWORK_ROLE_ARN" -Value $environmentNetworkRoleArn
+    Set-GithubVariable -Name "ENVIRONMENT_DNS_ROLE_ARN" -Value $environmentDnsRoleArn
+    Set-GithubVariable -Name "SHARED_SERVICES_VPC_ID" -Value $VpcId
+}
+
 # ── Write pinned.auto.tfvars.json ───────────────────────────────────────────
 # Values the aws/ Terraform module needs but that must never come from
 # topology.json/POST /bootstrap/aws -- changing them means re-running this
@@ -1327,6 +1489,10 @@ $pinnedObject = [ordered]@{
     # Read by scripts/apply_runners.sh in the bootstrap build.
     runners_enabled                            = $runnersEnabled
 }
+# ENVIRONMENTS: the workload accounts get the environment workflows' two roles
+# (StackSet) and the SCPs protect them. Added only when the switch is on, so
+# with it off this file is byte for byte what it was before the switch existed.
+if ($environmentsPipeline) { $pinnedObject.enable_environments = $true }
 $pinnedJson = $pinnedObject | ConvertTo-Json
 
 function Write-GithubFile {

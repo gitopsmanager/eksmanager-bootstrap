@@ -15,3 +15,9 @@ variable "enable_agentless_boundaries" {
   type    = bool
   default = false
 }
+
+# Opt-in -- see aws/variables.tf. false renders the template exactly as before.
+variable "enable_environments" {
+  type    = bool
+  default = false
+}

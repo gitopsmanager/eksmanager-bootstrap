@@ -82,15 +82,38 @@
 # before sending. That drops shared to 3,519 and costs only the readability of
 # the stored copy; the files here stay as they are either way. It was in place
 # briefly when a since-merged alias statement pushed the document to 5,249.
+#
+# enable_environments (opt-in, setup-pipeline ENVIRONMENTS=1) adds the
+# environment workflows' four roles to the protected lists, by text, so that
+# with it off both documents are still the files as written:
+#   shared  ProtectEKSManagerIdentities also names the two sign-in roles
+#           (terraform/environment-pipeline). Two ARNs on one line, 156
+#           characters: 4,765 -> 4,921 of 5,120.
+#   spoke   ProtectEKSManagerAdminRole also names the two workload roles the
+#           StackSet makes (EKSManagerEnvironmentNetworkRole, ...DnsRole), as
+#           one pattern. 1,923 -> 1,975.
+# Each replace() matches one line that occurs once in its file; the
+# preconditions on the two policies fail the plan if an edit to a file ever
+# makes it match nothing, rather than leaving the roles silently unprotected.
 locals {
+  scp_spoke_file = file("${path.module}/eksmanager-scp-spoke.json")
   scp_spoke_content = replace(
-    file("${path.module}/eksmanager-scp-spoke.json"),
+    var.enable_environments ? replace(
+      local.scp_spoke_file,
+      "\"Resource\": \"arn:aws:iam::*:role/EKSManagerAdminRole\",",
+      "\"Resource\": [\"arn:aws:iam::*:role/EKSManagerAdminRole\", \"arn:aws:iam::*:role/EKSManagerEnvironment*Role\"],"
+    ) : local.scp_spoke_file,
     "{{SHARED_SERVICES_ACCOUNT_ID}}",
     var.shared_services_account_id
   )
 
+  scp_shared_file = file("${path.module}/eksmanager-scp-shared.json")
   scp_shared_content = replace(
-    file("${path.module}/eksmanager-scp-shared.json"),
+    var.enable_environments ? replace(
+      local.scp_shared_file,
+      "\"arn:aws:iam::{{SHARED_SERVICES_ACCOUNT_ID}}:role/EKSManager-push-ecr\",",
+      "\"arn:aws:iam::{{SHARED_SERVICES_ACCOUNT_ID}}:role/EKSManager-push-ecr\", \"arn:aws:iam::{{SHARED_SERVICES_ACCOUNT_ID}}:role/EKSManagerEnvironmentNetworkGithubActionsRole\", \"arn:aws:iam::{{SHARED_SERVICES_ACCOUNT_ID}}:role/EKSManagerEnvironmentDnsGithubActionsRole\","
+    ) : local.scp_shared_file,
     "{{SHARED_SERVICES_ACCOUNT_ID}}",
     var.shared_services_account_id
   )
@@ -149,6 +172,13 @@ resource "aws_organizations_policy" "spoke" {
   description = "Protects EKSManagerAdminRole and its permissions boundary in cluster accounts"
   type        = "SERVICE_CONTROL_POLICY"
   content     = local.scp_spoke_content
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_environments || strcontains(local.scp_spoke_content, "EKSManagerEnvironment*Role")
+      error_message = "enable_environments: eksmanager-scp-spoke.json no longer has the line the environment roles are added to (see the locals above)."
+    }
+  }
 }
 
 resource "aws_organizations_policy_attachment" "spoke" {
@@ -236,6 +266,13 @@ resource "aws_organizations_policy" "shared" {
   description = "Protects the EKSManager hub: agent and pipeline identities, secrets, CMK and control data"
   type        = "SERVICE_CONTROL_POLICY"
   content     = local.scp_shared_content
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_environments || (strcontains(local.scp_shared_content, "EKSManagerEnvironmentDnsGithubActionsRole") && length(local.scp_shared_content) <= 5120)
+      error_message = "enable_environments: eksmanager-scp-shared.json no longer has the line the environment sign-in roles are added to, or the policy is over the 5,120 character limit (see the locals above)."
+    }
+  }
 }
 
 resource "aws_organizations_policy_attachment" "shared" {

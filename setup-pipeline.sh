@@ -90,6 +90,13 @@
 #   export CLUSTER_MONITOR=1                        # the cluster monitor: ECS tasks may
 #                                                   # assume the agent role, which may read
 #                                                   # the M2M client secret
+#   export ENVIRONMENTS=1                           # environments (network and DNS, with
+#                                                   # CREATE_CLUSTER): the two environment
+#                                                   # workflows' sign-in roles (GitHub OIDC),
+#                                                   # their GitHub environments (made with
+#                                                   # gh, as you: needs repository admin) and
+#                                                   # repo variables, and each workflow's own
+#                                                   # role in every workload account
 #   export IDENTITY_CENTER_REGION="eu-west-1"       # optional — skips the region search
 #                                                   # entirely. Cached from the previous
 #                                                   # run when not set; needed only on a
@@ -242,6 +249,7 @@ opt_in() { case "${1:-}" in 1|true) echo true ;; *) echo false ;; esac; }
 CREATE_CLUSTER_ENABLED=$(opt_in "${CREATE_CLUSTER:-}")
 RUNNERS_ENABLED=$(opt_in "${RUNNERS:-}")
 CLUSTER_MONITOR_ENABLED=$(opt_in "${CLUSTER_MONITOR:-}")
+ENVIRONMENTS_ENABLED=$(opt_in "${ENVIRONMENTS:-}")
 # Named to match the field in the Settings -> Terraform tile, and to sit
 # beside MANAGEMENT_ACCOUNT_REGION and IDENTITY_CENTER_REGION rather than
 # being the one bare REGION among them. The tile emits this name, so there
@@ -1291,6 +1299,26 @@ if $CC_CODEBUILD && [[ -z "$CREATE_CLUSTER_RUNNER_IMAGE" ]]; then
   echo "ERROR: CREATE_CLUSTER_CODEBUILD=1 needs CREATE_CLUSTER_RUNNER_IMAGE (the CodeBuild runner's image)." >&2
   exit 1
 fi
+# The environments keep their Terraform state in the create's bucket, which
+# only CREATE_CLUSTER makes.
+if $ENVIRONMENTS_ENABLED && ! $CREATE_CLUSTER_ENABLED; then
+  echo "ERROR: ENVIRONMENTS=1 needs CREATE_CLUSTER=1 (the environments' state is kept in the create-cluster state bucket)." >&2
+  exit 1
+fi
+# The two GitHub environments are made with gh, as the person running this:
+# creating an environment takes repository administration, which the GitHub
+# App (whose token sets the repository variables) is not given. Checked here,
+# before anything is applied.
+if $ENVIRONMENTS_ENABLED; then
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "ERROR: ENVIRONMENTS=1 needs the GitHub CLI (gh) on PATH, signed in (gh auth login) as an administrator of ${GITHUB_REPO}: it creates the GitHub environments environment-network and environment-dns." >&2
+    exit 1
+  fi
+  if [[ "$(gh api "repos/${GITHUB_REPO}" --jq '.permissions.admin' 2>/dev/null || true)" != "true" ]]; then
+    echo "ERROR: ENVIRONMENTS=1: gh is not signed in as an administrator of ${GITHUB_REPO} (gh auth status). Creating a GitHub environment and its deployment-branch rule takes repository administration." >&2
+    exit 1
+  fi
+fi
 if $CREATE_CLUSTER_ENABLED; then
 
   echo ""
@@ -1381,6 +1409,112 @@ if $CREATE_CLUSTER_ENABLED; then
     echo "bootstrap-create-cluster.yml can run."
     echo "================================================================"
   fi
+fi
+
+# ── Environments: network and DNS (Terraform) ────────────────────────────────
+# The sign-in roles of environment-network.yml and environment-dns.yml
+# (EKSManagerEnvironmentNetworkGithubActionsRole and
+# EKSManagerEnvironmentDnsGithubActionsRole, GitHub OIDC), from
+# terraform/environment-pipeline, against its own state beside the others'.
+# Applied only with ENVIRONMENTS=1 (which needs CREATE_CLUSTER=1: the
+# environments' states go in the create's bucket, under environments/).
+#
+# One role per workflow, and neither is the agent's: each may assume only its
+# own role in the workload accounts (EKSManagerEnvironmentNetworkRole /
+# EKSManagerEnvironmentDnsRole). Those are the StackSet's: enable_environments,
+# pinned below and applied by the next bootstrap build. The sign-in roles are
+# made here first because IAM refuses a trust naming a role that does not
+# exist.
+#
+# What tells the two workflows apart at sign-in is the GitHub environment each
+# job declares: a role trusts the subject repo:<org>/<repo>:environment:<name>.
+# That subject carries no branch, so the branch rule is the GitHub
+# environment's: both are created here with their deployment branches
+# restricted to main.
+ENVIRONMENTS_PIPELINE=false
+ENVIRONMENT_NETWORK_ROLE_ARN=""
+ENVIRONMENT_DNS_ROLE_ARN=""
+
+# ensure_github_environment <name>: the GitHub environment exists and deploys
+# from main only. Safe to re-run: an environment that already has a custom
+# branch policy is not rewritten (so reviewers added to it are kept), and the
+# main rule is added only when missing.
+ensure_github_environment() {
+  local name="$1" custom policies others
+  custom=$(gh api "repos/${GITHUB_REPO}/environments/${name}" \
+    --jq '.deployment_branch_policy.custom_branch_policies // false' 2>/dev/null || echo missing)
+  if [[ "$custom" != "true" ]]; then
+    if ! printf '%s' '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' \
+        | gh api -X PUT "repos/${GITHUB_REPO}/environments/${name}" --input - >/dev/null; then
+      echo "ERROR: could not create the GitHub environment ${name} on ${GITHUB_REPO} with a custom deployment-branch policy. (On a private repository this needs a GitHub plan that has environments.)" >&2
+      exit 1
+    fi
+    if [[ "$custom" == "missing" ]]; then echo "  GitHub environment ${name} created."; else echo "  GitHub environment ${name}: deployment branches now restricted."; fi
+  fi
+  if ! policies=$(gh api "repos/${GITHUB_REPO}/environments/${name}/deployment-branch-policies" --jq '.branch_policies[].name'); then
+    echo "ERROR: could not read the deployment-branch policies of GitHub environment ${name}." >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$policies" | grep -qx 'main'; then
+    if ! gh api -X POST "repos/${GITHUB_REPO}/environments/${name}/deployment-branch-policies" \
+        -f name=main -f type=branch >/dev/null; then
+      echo "ERROR: could not restrict GitHub environment ${name} to main." >&2
+      exit 1
+    fi
+    echo "  GitHub environment ${name}: deploys from main only."
+  fi
+  others=$(printf '%s\n' "$policies" | grep -vx 'main' | grep . || true)
+  if [[ -n "$others" ]]; then
+    echo "  WARNING: GitHub environment ${name} also allows: $(printf '%s' "$others" | tr '\n' ' ')"
+    echo "           Anything that can run a workflow there can sign in to that workflow's AWS role. Remove them unless you mean it."
+  fi
+}
+
+if $ENVIRONMENTS_ENABLED; then
+
+  echo ""
+  echo "================================================================"
+  echo "Running terraform apply (terraform/environment-pipeline)..."
+  echo "================================================================"
+  echo ""
+
+  cd "${SCRIPT_DIR}/terraform/environment-pipeline"
+  tf_version_guard "setup/environment-pipeline/terraform.tfstate"
+  terraform init -input=false \
+    -backend-config="bucket=${STATE_BUCKET}" \
+    -backend-config="region=${REGION}"
+
+  terraform apply \
+    -var="shared_services_account_id=${SHARED_SERVICES_ACCOUNT_ID}" \
+    -var="shared_services_role_name=${SHARED_SERVICES_ROLE_NAME}" \
+    -var="region=${REGION}" \
+    -var="state_bucket=${CREATE_CLUSTER_STATE_BUCKET}" \
+    -var="vpc_id=${VPC_ID}" \
+    -var="github_repo=${GITHUB_REPO}" \
+    -var="github_owner_id=${GITHUB_OWNER_ID}" \
+    -var="github_repo_id=${GITHUB_REPO_ID}" \
+    -var="github_oidc_provider_arn=${OIDC_PROVIDER_ARN}"
+
+  ENVIRONMENTS_PIPELINE=true
+  ENVIRONMENT_NETWORK_ROLE_ARN=$(terraform output -raw network_role_arn)
+  ENVIRONMENT_DNS_ROLE_ARN=$(terraform output -raw dns_role_arn)
+  cd "${SCRIPT_DIR}"
+
+  echo ""
+  echo "GitHub environments (deployment branches: main only)..."
+  ensure_github_environment "environment-network"
+  ensure_github_environment "environment-dns"
+
+  echo ""
+  echo "================================================================"
+  echo "NEXT -- run the bootstrap build before the environment workflows"
+  echo "================================================================"
+  echo "pinned.auto.tfvars.json now asks for EKSManagerEnvironmentNetworkRole"
+  echo "and EKSManagerEnvironmentDnsRole in every enrolled workload account;"
+  echo "the next bootstrap build applies it (StackSet). Until then"
+  echo "environment-network.yml and environment-dns.yml fail at the hop"
+  echo "into the workload account."
+  echo "================================================================"
 fi
 
 b64url() {
@@ -1492,6 +1626,14 @@ if $CREATE_CLUSTER_PIPELINE; then
   fi
 fi
 
+# environment-network.yml and environment-dns.yml: each signs in to its own
+# role. The VPC is the other end of network.peering.create.
+if $ENVIRONMENTS_PIPELINE; then
+  set_github_variable "ENVIRONMENT_NETWORK_ROLE_ARN" "$ENVIRONMENT_NETWORK_ROLE_ARN"
+  set_github_variable "ENVIRONMENT_DNS_ROLE_ARN" "$ENVIRONMENT_DNS_ROLE_ARN"
+  set_github_variable "SHARED_SERVICES_VPC_ID" "$VPC_ID"
+fi
+
 # ── Write pinned.auto.tfvars.json ───────────────────────────────────────────
 # Values the aws/ Terraform module needs but that must never come from
 # topology.json/POST /bootstrap/aws -- changing them means re-running this
@@ -1571,6 +1713,13 @@ AGENT_TRUST_ECS_TASKS=false
 if $RUNNERS_ENABLED || $CLUSTER_MONITOR_ENABLED; then AGENT_TRUST_ECS_TASKS=true; fi
 # The cluster monitor signs in to the GUI with the M2M client secret.
 AGENT_M2M_READ=$CLUSTER_MONITOR_ENABLED
+# ENVIRONMENTS: the workload accounts get the environment workflows' two roles
+# (StackSet) and the SCPs protect them. Written only when the switch is on, so
+# with it off this file is byte for byte what it was before the switch existed.
+ENVIRONMENTS_PINNED=""
+if $ENVIRONMENTS_PIPELINE; then
+  ENVIRONMENTS_PINNED=$',\n  "enable_environments": true'
+fi
 
 PINNED_JSON=$(cat <<EOF
 {
@@ -1595,7 +1744,7 @@ PINNED_JSON=$(cat <<EOF
   "agent_role_trust_eso": ${AGENT_TRUST_ESO},
   "agent_role_m2m_read": ${AGENT_M2M_READ},
   "enable_agentless_boundaries": ${ENABLE_AGENTLESS_BOUNDARIES},
-  "runners_enabled": ${RUNNERS_ENABLED}
+  "runners_enabled": ${RUNNERS_ENABLED}${ENVIRONMENTS_PINNED}
 }
 EOF
 )

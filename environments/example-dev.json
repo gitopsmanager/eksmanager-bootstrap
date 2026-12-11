@@ -1,0 +1,19 @@
+{
+  "name": "dev",
+  "domain": "acme.com",
+  "account": "123456789012",
+  "region": "eu-west-1",
+  "network": {
+    "create": true,
+    "cidr": "10.20.0.0/16",
+    "peering": { "create": true }
+  },
+  "nat": {
+    "create": true
+  },
+  "dns": {
+    "public_zone": { "create": true },
+    "private_zone": { "create": true },
+    "roles": { "create": true }
+  }
+}
