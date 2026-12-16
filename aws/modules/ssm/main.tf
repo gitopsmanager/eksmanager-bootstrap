@@ -135,17 +135,15 @@ resource "aws_ssm_parameter" "cognito_url" {
 # cannot reach those -- they are created by the agent through the AWS CLI, not
 # by this module -- so the value is published here instead.
 #
-# Always written, even when empty: the agent treats an empty key as "no tag",
-# and a missing parameter would have it guessing between "not configured" and
-# "cannot read Parameter Store".
-resource "aws_ssm_parameter" "resource_tag_name" {
-  name  = "/EKSManager/config/resource-tag-name"
+# One parameter holding every tag as a JSON object, {"key": "value", ...}.
+# It replaces /EKSManager/config/resource-tag-name and -value, which held one
+# pair; applying this removes those two.
+#
+# Always written, "{}" when there are no tags: a missing parameter would have
+# the agent guessing between "not configured" and "cannot read Parameter
+# Store".
+resource "aws_ssm_parameter" "resource_tags" {
+  name  = "/EKSManager/config/resource-tags"
   type  = "String"
-  value = var.resource_tag_name == "" ? "none" : var.resource_tag_name
-}
-
-resource "aws_ssm_parameter" "resource_tag_value" {
-  name  = "/EKSManager/config/resource-tag-value"
-  type  = "String"
-  value = var.resource_tag_value == "" ? "none" : var.resource_tag_value
+  value = jsonencode(var.resource_tags)
 }

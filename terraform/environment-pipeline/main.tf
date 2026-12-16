@@ -95,8 +95,7 @@ locals {
         Effect = "Allow"
         Action = ["ssm:GetParameter"]
         Resource = [
-          "arn:aws:ssm:${var.region}:${var.shared_services_account_id}:parameter/EKSManager/config/resource-tag-name",
-          "arn:aws:ssm:${var.region}:${var.shared_services_account_id}:parameter/EKSManager/config/resource-tag-value",
+          "arn:aws:ssm:${var.region}:${var.shared_services_account_id}:parameter/EKSManager/config/resource-tags",
         ]
       },
     ]

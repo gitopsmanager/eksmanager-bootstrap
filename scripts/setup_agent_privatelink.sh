@@ -113,8 +113,8 @@ echo "PrivateLink: service=${SERVICE_NAME} host=${HOST} subnet=${SUBNET_ID}"
 # tag policies and other tooling write it, so leaving it alone avoids a
 # collision -- the same reason the agent omits it.
 #
-# The customer's cost-allocation tag is included when configured and omitted
-# entirely when not: AWS rejects an empty tag key rather than ignoring it.
+# The customer's cost-allocation tags (resource_tags in the pinned file) are
+# added when there are any.
 TAGS_JSON=$(python3 - "$PINNED" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -124,9 +124,13 @@ tags = [
     {"Key": "Environment", "Value": "production"},
     {"Key": "Module",      "Value": "terraform-aws-eksmanager"},
 ]
-name = (d.get("resource_tag_name") or "").strip()
-if name:
-    tags.append({"Key": name, "Value": (d.get("resource_tag_value") or "").strip()})
+# As Terraform's default_tags merge does: a cost tag with the same key as a
+# fixed one replaces it.
+merged = {t["Key"]: t["Value"] for t in tags}
+for key, value in (d.get("resource_tags") or {}).items():
+    if key and key != "EKSManager":
+        merged[key] = value or ""
+tags = [{"Key": k, "Value": v} for k, v in merged.items()]
 print(json.dumps(tags))
 PY
 )

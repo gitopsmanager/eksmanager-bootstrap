@@ -44,12 +44,9 @@ terraform {
 }
 
 locals {
-  # The customer's cost-allocation tag, merged into every provider's
-  # default_tags. Omitted entirely when no key is configured -- an empty tag key
-  # is rejected by the AWS API rather than ignored.
-  extra_tags = var.resource_tag_name == "" ? {} : {
-    (var.resource_tag_name) = var.resource_tag_value
-  }
+  # The customer's cost-allocation tags, merged into every provider's
+  # default_tags. An empty map adds nothing.
+  extra_tags = var.resource_tags
 
   # Keys are spaced because that is the form the customer's AWS reseller asked
   # for. Unusual, and awkward in IAM conditions -- "aws:RequestTag/Managed By"

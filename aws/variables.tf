@@ -282,17 +282,19 @@ variable "identity_center_resolved_region" {
 #
 # Reaches resources by two separate routes: Terraform-created ones through the
 # provider default_tags blocks in providers.tf, and agent-created ones (the EKS
-# cluster and its node groups) by way of the SSM parameters below, which the
-# agent reads at create time. Terraform cannot tag the latter -- it never sees
-# them.
-variable "resource_tag_name" {
-  description = "Tag key applied to all resources this installation creates. Empty disables the tag."
-  type        = string
-  default     = ""
-}
+# cluster and its node groups) by way of the SSM parameter in modules/ssm,
+# which the agent reads at create time. Terraform cannot tag the latter -- it
+# never sees them.
+#
+# A map, any number of tags (it was one resource_tag_name/resource_tag_value
+# pair). setup-pipeline.sh checks the keys and values before pinning them.
+variable "resource_tags" {
+  description = "Tags applied to all resources this installation creates, as key = value. Empty for none."
+  type        = map(string)
+  default     = {}
 
-variable "resource_tag_value" {
-  description = "Tag value paired with resource_tag_name."
-  type        = string
-  default     = ""
+  validation {
+    condition     = !contains(keys(var.resource_tags), "EKSManager")
+    error_message = "resource_tags must not set the key EKSManager: it is the ownership tag IAM policy conditions match on."
+  }
 }

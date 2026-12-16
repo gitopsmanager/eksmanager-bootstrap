@@ -64,8 +64,9 @@
 #   export GITHUB_OIDC_PROVIDER_ARN=""             # optional — see main.tf's github_oidc_provider_arn
 #   export VPC_ID="vpc-..."
 #   export SUBNET_ID="subnet-..."
-#   export RESOURCE_TAG_NAME="CostCentre"           # optional — tags every resource
-#   export RESOURCE_TAG_VALUE="platform"            # optional — paired with the above
+#   export RESOURCE_TAGS='{"CostCentre":"platform"}'  # optional — tags every resource; a
+#                                                   # JSON object, any number of tags, as
+#                                                   # the Terraform tile writes it
 #   export SHARED_SERVICES_REGION="eu-west-1"       # required
 #
 #   OPT-IN FEATURES -- all off unless set. Off, this script and the bootstrap
@@ -265,8 +266,78 @@ REGION="${SHARED_SERVICES_REGION:-}"
 MANAGEMENT_ACCOUNT_REGION="${MANAGEMENT_ACCOUNT_REGION:-}"
 AGENT_NAME="${AGENT_NAME:-aws-eksmanager-agent}"
 AGENT_AMI="${AGENT_AMI:-}"
-RESOURCE_TAG_NAME="${RESOURCE_TAG_NAME:-}"
-RESOURCE_TAG_VALUE="${RESOURCE_TAG_VALUE:-}"
+# The cost tags: a JSON object of string values, exactly as the Settings ->
+# Terraform tile writes it ({"key":"value","key2":"value2"}, no spaces between
+# the parts). It replaced RESOURCE_TAG_NAME / RESOURCE_TAG_VALUE, which held
+# one pair; a shell that still exports those is stopped here rather than
+# losing its tag without a word.
+RESOURCE_TAGS="${RESOURCE_TAGS:-}"
+[ -n "$RESOURCE_TAGS" ] || RESOURCE_TAGS='{}'
+if [ -n "${RESOURCE_TAG_NAME:-}" ] && [ "$RESOURCE_TAGS" = '{}' ]; then
+  echo "ERROR: RESOURCE_TAG_NAME / RESOURCE_TAG_VALUE are no longer read. Set RESOURCE_TAGS instead," >&2
+  echo "       e.g. export RESOURCE_TAGS='{\"${RESOURCE_TAG_NAME}\":\"${RESOURCE_TAG_VALUE:-}\"}'" >&2
+  echo "       (Settings -> Terraform tile -> Generate writes it), or unset RESOURCE_TAG_NAME for no tags." >&2
+  exit 1
+fi
+
+# Read into two arrays with bash alone (no jq or python3 on the operator's
+# machine, see the state bucket's tags below). That is safe only because the
+# characters are restricted to the set every AWS service accepts in a tag --
+# letters, digits, space and _ . : / = + - @ -- so a key or value can hold no
+# quote, backslash or comma. The object is then written back out from the
+# arrays and must equal what was given: anything else in it (a number, a
+# nested object, an escape, stray spaces) fails that comparison and stops here.
+RESOURCE_TAG_KEYS=()
+RESOURCE_TAG_VALUES=()
+_tag_rest="$RESOURCE_TAGS"
+_tag_pair='"([A-Za-z0-9 _.:/=+@-]+)":"([A-Za-z0-9 _.:/=+@-]*)"'
+while [[ "$_tag_rest" =~ $_tag_pair ]]; do
+  RESOURCE_TAG_KEYS+=("${BASH_REMATCH[1]}")
+  RESOURCE_TAG_VALUES+=("${BASH_REMATCH[2]}")
+  _tag_rest="${_tag_rest#*"${BASH_REMATCH[0]}"}"
+done
+_tag_rebuilt='{'
+# The count is tested first: under `set -u`, older bash reports an empty
+# array's expansion as an unbound variable.
+if [ ${#RESOURCE_TAG_KEYS[@]} -gt 0 ]; then
+  for i in "${!RESOURCE_TAG_KEYS[@]}"; do
+    [[ $i -gt 0 ]] && _tag_rebuilt+=','
+    _tag_rebuilt+="\"${RESOURCE_TAG_KEYS[$i]}\":\"${RESOURCE_TAG_VALUES[$i]}\""
+  done
+fi
+_tag_rebuilt+='}'
+if [ "$_tag_rebuilt" != "$RESOURCE_TAGS" ]; then
+  echo "ERROR: RESOURCE_TAGS is not a JSON object of tags this script can read:" >&2
+  echo "         ${RESOURCE_TAGS}" >&2
+  echo "       Expected {\"key\":\"value\",\"key2\":\"value2\"} with no spaces between the parts; keys and" >&2
+  echo "       values of letters, digits, spaces and _ . : / = + - @ only. Copy it from the Terraform tile." >&2
+  exit 1
+fi
+if [ ${#RESOURCE_TAG_KEYS[@]} -gt 0 ]; then
+for i in "${!RESOURCE_TAG_KEYS[@]}"; do
+  _k="${RESOURCE_TAG_KEYS[$i]}"
+  _lower=$(printf '%s' "$_k" | tr '[:upper:]' '[:lower:]')
+  if [ "$_k" = "EKSManager" ]; then
+    echo "ERROR: RESOURCE_TAGS sets the key EKSManager, the ownership tag IAM policy conditions match on. Use another key." >&2
+    exit 1
+  fi
+  if [[ "$_lower" == aws:* ]]; then
+    echo "ERROR: RESOURCE_TAGS key '${_k}' starts with aws:, which AWS reserves." >&2
+    exit 1
+  fi
+  if [ ${#_k} -gt 128 ] || [ ${#RESOURCE_TAG_VALUES[$i]} -gt 256 ]; then
+    echo "ERROR: RESOURCE_TAGS '${_k}': a key is at most 128 characters and a value at most 256." >&2
+    exit 1
+  fi
+  for j in "${!RESOURCE_TAG_KEYS[@]}"; do
+    if [ "$j" -lt "$i" ] && [ "${RESOURCE_TAG_KEYS[$j]}" = "$_k" ]; then
+      echo "ERROR: RESOURCE_TAGS has the key '${_k}' twice." >&2
+      exit 1
+    fi
+  done
+done
+fi
+unset _tag_rest _tag_pair _tag_rebuilt _k _lower
 EKSMANAGER_CLIENT_ID="${EKSMANAGER_CLIENT_ID:-}"
 EKSMANAGER_CLIENT_SECRET="${EKSMANAGER_CLIENT_SECRET:-}"
 COGNITO_URL="${EKSMANAGER_COGNITO_URL:-}"
@@ -466,10 +537,18 @@ set +e
   BUCKET_TAG_KEYS=("Deployed By" "Managed By" "Environment" "Module")
   BUCKET_TAG_VALUES=("GitOpsManager" "EKSManagerBootstrap" "production" "terraform-aws-eksmanager")
 
-  if [[ -n "$RESOURCE_TAG_NAME" ]]; then
-    BUCKET_TAG_KEYS+=("$RESOURCE_TAG_NAME")
-    BUCKET_TAG_VALUES+=("$RESOURCE_TAG_VALUE")
-  fi
+  # The cost tags. One with the same key as a fixed tag above replaces it, as
+  # Terraform's default_tags merge does for everything else.
+  [ ${#RESOURCE_TAG_KEYS[@]} -gt 0 ] && for i in "${!RESOURCE_TAG_KEYS[@]}"; do
+    for j in "${!BUCKET_TAG_KEYS[@]}"; do
+      if [[ "${BUCKET_TAG_KEYS[$j]}" == "${RESOURCE_TAG_KEYS[$i]}" ]]; then
+        BUCKET_TAG_VALUES[$j]="${RESOURCE_TAG_VALUES[$i]}"
+        continue 2
+      fi
+    done
+    BUCKET_TAG_KEYS+=("${RESOURCE_TAG_KEYS[$i]}")
+    BUCKET_TAG_VALUES+=("${RESOURCE_TAG_VALUES[$i]}")
+  done
 
   # Carry over anything already on the bucket that we do not set ourselves, so a
   # customer's own tags survive. Tab-separated is safe here: AWS does not permit
@@ -1737,8 +1816,7 @@ PINNED_JSON=$(cat <<EOF
   "eks_manager_identity_center_role_arn": "${IDENTITY_CENTER_ROLE_ARN}",
   "identity_store_id": "${IDENTITY_STORE_ID}",
   "identity_center_resolved_region": "${IDENTITY_CENTER_RESOLVED_REGION}",
-  "resource_tag_name": "${RESOURCE_TAG_NAME}",
-  "resource_tag_value": "${RESOURCE_TAG_VALUE}",
+  "resource_tags": ${RESOURCE_TAGS},
   "agent_role_trust_codebuild": ${AGENT_TRUST_CODEBUILD},
   "agent_role_trust_ecs_tasks": ${AGENT_TRUST_ECS_TASKS},
   "agent_role_trust_eso": ${AGENT_TRUST_ESO},

@@ -1463,6 +1463,35 @@ Write-Host "Writing pinned.auto.tfvars.json to $GithubRepo..."
 # tasks as EKSManagerAgentRole until they have roles of their own.
 $agentTrustEcsTasks = $runnersEnabled -or $clusterMonitorEnabled
 
+# The cost tags: $env:RESOURCE_TAGS, a JSON object of string values as the
+# Settings -> Terraform tile writes it ({"key":"value","key2":"value2"}). The
+# same rules as setup-pipeline.sh: keys and values of letters, digits, spaces
+# and _ . : / = + - @ only, no EKSManager key (the ownership tag IAM policy
+# conditions match on), no aws: prefix. This script did not pin a cost tag
+# before; the state bucket's tags are still set only by setup-pipeline.sh.
+$resourceTags = [ordered]@{}
+if ($env:RESOURCE_TAG_NAME -and -not $env:RESOURCE_TAGS) {
+    throw "RESOURCE_TAG_NAME / RESOURCE_TAG_VALUE are no longer read. Set RESOURCE_TAGS instead (Settings -> Terraform tile -> Generate writes it), or clear RESOURCE_TAG_NAME for no tags."
+}
+if ($env:RESOURCE_TAGS) {
+    try { $parsedTags = $env:RESOURCE_TAGS | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "RESOURCE_TAGS is not JSON: $($env:RESOURCE_TAGS)" }
+    if ($parsedTags -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "RESOURCE_TAGS must be a JSON object of tags, e.g. {`"CostCentre`":`"platform`"}"
+    }
+    foreach ($property in $parsedTags.PSObject.Properties) {
+        $tagKey = $property.Name
+        if ($property.Value -isnot [string]) { throw "RESOURCE_TAGS '$tagKey': the value must be a string." }
+        $tagValue = $property.Value
+        if ($tagKey -cnotmatch '^[A-Za-z0-9 _.:/=+@-]{1,128}$' -or $tagValue -cnotmatch '^[A-Za-z0-9 _.:/=+@-]{0,256}$') {
+            throw "RESOURCE_TAGS '$tagKey': keys (up to 128 characters) and values (up to 256) may hold letters, digits, spaces and _ . : / = + - @ only."
+        }
+        if ($tagKey -ceq 'EKSManager') { throw "RESOURCE_TAGS sets the key EKSManager, the ownership tag IAM policy conditions match on. Use another key." }
+        if ($tagKey -like 'aws:*') { throw "RESOURCE_TAGS key '$tagKey' starts with aws:, which AWS reserves." }
+        $resourceTags[$tagKey] = $tagValue
+    }
+}
+
 $pinnedObject = [ordered]@{
     management_account_id     = $ManagementAccountId
     management_account_region = $ManagementAccountRegion
@@ -1477,6 +1506,7 @@ $pinnedObject = [ordered]@{
     eks_manager_identity_center_role_arn      = $identityCenterRoleArn
     identity_store_id                         = $identityStoreId
     identity_center_resolved_region            = $identityCenterResolvedRegion
+    resource_tags                              = $resourceTags
     # TEMPORARY -- MUST CHANGE: CodeBuild may assume EKSManagerAgentRole while
     # the create-cluster runner runs as it, and so may the External Secrets
     # roles (EKSManager-*-eso) of the clusters it creates.
